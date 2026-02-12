@@ -1,16 +1,24 @@
 const Room = require('../models/Room');
 
-
-// 1. CREATE: Forces a hard save to MongoDB
+// 1. CREATE: Returns the new room object as JSON
 exports.createRoom = async (req, res) => {
   try {
     const roomCode = Math.random().toString(36).substring(2, 8).toUpperCase();
-    const newRoom = new Room({ roomCode, host: req.user?.id || null, queue: [] });
-    await newRoom.save(); 
+    // Use req.user.id if you have auth middleware, otherwise null
+    const newRoom = new Room({ 
+      roomCode, 
+      host: req.user ? req.user.id : null, 
+      queue: [] 
+    });
+    
+    await newRoom.save();
     console.log(`✅ Room Saved to DB: ${roomCode}`);
-    res.status(201).json(newRoom);
+    
+    // Explicitly return JSON with a 201 Created status
+    return res.status(201).json(newRoom); 
   } catch (err) {
-    res.status(500).json({ error: "Database failed to create room" });
+    console.error("Room Creation Error:", err);
+    return res.status(500).json({ error: "Database failed to create room" });
   }
 };
 
@@ -18,81 +26,95 @@ exports.createRoom = async (req, res) => {
 exports.getRoom = async (req, res) => {
   try {
     const room = await Room.findOne({ roomCode: req.params.code.toUpperCase() });
-    if (!room) return res.status(404).json({ error: "Room not found" });
-    res.json(room);
+    if (!room) {
+      return res.status(404).json({ error: "Room not found" });
+    }
+    return res.json(room);
   } catch (err) {
-    res.status(500).json({ error: "Server error" });
+    return res.status(500).json({ error: "Server error" });
   }
 };
 
-// 3. ADD SONG: Fixed with 10-song limit and duplicate check
-exports.addSong = async (roomCode, songData) => {
-    try {
-        const room = await Room.findOne({ roomCode: roomCode.toUpperCase() });
-        if (!room) throw new Error("Room does not exist in Database");
-
-        const isDuplicate = room.queue.some(song => song.videoId === songData.videoId);
-        if (isDuplicate) throw new Error("This song is already in the queue");
-
-        const userSongs = room.queue.filter(s => s.addedBy === songData.addedBy).length;
-        if (userSongs >= 10) throw new Error("Queue is full! (10 song limit reached)");
-
-        room.queue.push(songData);
-        // Set auto-play if it's the first song
-        if (room.queue.length === 1 && !room.nowPlaying) {
-            room.nowPlaying = room.queue[0];
-        }
-
-        await room.save();
-        return { queue: room.queue, nowPlaying: room.nowPlaying };
-    } catch (err) {
-        throw err;
+// 3. SKIP/NEXT: Logic for room users
+exports.skipToNext = async (roomCode) => {
+  try {
+    const room = await Room.findOne({ roomCode: roomCode.toUpperCase() });
+    if (!room) throw new Error("Room not found");
+    
+    if (room.queue.length === 0) {
+      room.nowPlaying = null;
+    } else {
+      room.nowPlaying = room.queue.shift(); 
     }
+    await room.save();
+    return { queue: room.queue, nowPlaying: room.nowPlaying };
+  } catch (err) {
+    throw err;
+  }
 };
 
-// 4. VOTE: Updated to return correct object structure { queue, nowPlaying }
+// 4. ADD SONG
+exports.addSong = async (roomCode, songData) => {
+  try {
+    const room = await Room.findOne({ roomCode: roomCode.toUpperCase() });
+    if (!room) throw new Error("Room does not exist");
+
+    const isDuplicate = room.queue.some(song => song.videoId === songData.videoId);
+    if (isDuplicate) throw new Error("Already in queue");
+
+    if (room.queue.filter(s => s.addedBy === songData.addedBy).length >= 10) {
+      throw new Error("User song limit reached");
+    }
+
+    room.queue.push(songData);
+    if (room.queue.length === 1 && !room.nowPlaying) {
+      room.nowPlaying = room.queue[0];
+    }
+
+    await room.save();
+    return { queue: room.queue, nowPlaying: room.nowPlaying };
+  } catch (err) {
+    throw err;
+  }
+};
+
+// 5. VOTE
 exports.voteSong = async (roomCode, songId, userId) => {
-    try {
-        const room = await Room.findOne({ roomCode: roomCode.toUpperCase() });
-        if (!room) throw new Error("Room not found");
+  try {
+    const room = await Room.findOne({ roomCode: roomCode.toUpperCase() });
+    if (!room) throw new Error("Room not found");
 
-        const song = room.queue.id(songId);
-        if (!song) throw new Error("Song not found");
-        
-        const existingVote = song.votes.find(v => v.userId.toString() === userId);
-        if (existingVote) return { queue: room.queue, nowPlaying: room.nowPlaying };
+    const song = room.queue.id(songId); 
+    if (!song) throw new Error("Song not found");
 
-        song.votes.push({ userId });
-        song.totalWeight = song.votes.length;
-        
-        // Democratic Sort
-        room.queue.sort((a, b) => b.totalWeight - a.totalWeight);
-        
-        await room.save();
-        return { queue: room.queue, nowPlaying: room.nowPlaying };
-    } catch (err) {
-        throw err;
+    if (!song.votes.some(v => v.userId.toString() === userId.toString())) {
+      song.votes.push({ userId });
+      song.totalWeight = song.votes.length;
+      room.queue.sort((a, b) => b.totalWeight - a.totalWeight);
+      await room.save();
     }
-};  
 
+    return { queue: room.queue, nowPlaying: room.nowPlaying };
+  } catch (err) {
+    throw err;
+  }
+};
+
+// 6. REMOVE
 exports.removeSong = async (roomCode, songId) => {
-    try {
-        const room = await Room.findOneAndUpdate(
-            { roomCode: roomCode.toUpperCase() },
-            { $pull: { queue: { _id: songId } } }, // Removes the specific song by its MongoDB ID
-            { new: true }
-        );
-        
-        if (!room) throw new Error("Room not found");
-        
-        // If the removed song was 'nowPlaying', clear it or move to next
-        if (room.nowPlaying && room.nowPlaying._id.toString() === songId) {
-            room.nowPlaying = room.queue.length > 0 ? room.queue[0] : null;
-            await room.save();
-        }
-
-        return { queue: room.queue, nowPlaying: room.nowPlaying };
-    } catch (err) {
-        throw err;
+  try {
+    const room = await Room.findOneAndUpdate(
+      { roomCode: roomCode.toUpperCase() },
+      { $pull: { queue: { _id: songId } } },
+      { new: true }
+    );
+    
+    if (room && room.nowPlaying && room.nowPlaying._id.toString() === songId) {
+      room.nowPlaying = room.queue.length > 0 ? room.queue[0] : null;
+      await room.save();
     }
+    return { queue: room.queue, nowPlaying: room.nowPlaying };
+  } catch (err) {
+    throw err;
+  }
 };
