@@ -56,24 +56,30 @@ exports.skipToNext = async (roomCode) => {
 // 4. ADD SONG
 exports.addSong = async (roomCode, songData) => {
   try {
-    const room = await Room.findOne({ roomCode: roomCode.toUpperCase() });
+    const upperCode = roomCode.toUpperCase();
+    const room = await Room.findOne({ roomCode: upperCode });
     if (!room) throw new Error("Room does not exist");
+
+    // ✅ Log for debugging
+    console.log(`Adding song to room ${upperCode} by ${songData.addedBy}`);
 
     const isDuplicate = room.queue.some(song => song.videoId === songData.videoId);
     if (isDuplicate) throw new Error("Already in queue");
 
-    if (room.queue.filter(s => s.addedBy === songData.addedBy).length >= 10) {
-      throw new Error("User song limit reached");
-    }
+    // ✅ Temporary: Increase limit to 50 for testing
+    const userSongs = room.queue.filter(s => s.addedBy === songData.addedBy).length;
+    if (userSongs >= 50) throw new Error("User song limit reached");
 
     room.queue.push(songData);
-    if (room.queue.length === 1 && !room.nowPlaying) {
-      room.nowPlaying = room.queue[0];
+
+    if (!room.nowPlaying) {
+      room.nowPlaying = songData;
     }
 
     await room.save();
     return { queue: room.queue, nowPlaying: room.nowPlaying };
   } catch (err) {
+    console.error("AddSong Controller Error:", err.message);
     throw err;
   }
 };
